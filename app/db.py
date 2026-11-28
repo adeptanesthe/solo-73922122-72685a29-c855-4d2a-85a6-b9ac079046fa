@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS contracts (
     state       TEXT NOT NULL DEFAULT 'ACTIVE'
                 CHECK (state IN ('ACTIVE', 'DELIVERED', 'TERMINATED')),
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    created_by_transfer TEXT  -- original contract number when split off by a transfer
 );
 CREATE INDEX IF NOT EXISTS idx_contracts_batch_state ON contracts(batch_id, state);
 
@@ -74,7 +75,36 @@ CREATE TABLE IF NOT EXISTS receipts (
     contract_nos    TEXT NOT NULL,  -- JSON array
     terminated_at   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contract_transfers (
+    transfer_id           TEXT PRIMARY KEY,
+    transfer_no           TEXT NOT NULL UNIQUE,
+    contract_no           TEXT NOT NULL REFERENCES contracts(contract_no),
+    batch_id              TEXT NOT NULL,
+    from_party            TEXT NOT NULL,
+    to_party              TEXT NOT NULL,
+    base_ccy              TEXT NOT NULL,
+    quote_ccy             TEXT NOT NULL,
+    base_amount           INTEGER NOT NULL CHECK (base_amount > 0),
+    quote_amount          INTEGER NOT NULL CHECK (quote_amount > 0),
+    new_contract_no       TEXT NOT NULL UNIQUE,
+    residual_contract_no  TEXT NOT NULL,
+    new_base_amount       INTEGER NOT NULL CHECK (new_base_amount > 0),
+    new_quote_amount      INTEGER NOT NULL CHECK (new_quote_amount > 0),
+    residual_base_amount  INTEGER NOT NULL CHECK (residual_base_amount > 0),
+    residual_quote_amount INTEGER NOT NULL CHECK (residual_quote_amount > 0),
+    request_hash          TEXT NOT NULL,
+    created_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_contract ON contract_transfers(contract_no);
 """
+
+# Additive migrations for databases created by earlier versions.  Columns are
+# nullable so existing rows and old pending trials keep working unchanged.
+MIGRATIONS = [
+    ("contracts", "created_by_transfer", "TEXT"),
+    ("trial_items", "terms_hash", "TEXT"),
+]
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -99,7 +129,12 @@ def get_conn() -> sqlite3.Connection:
 
 def init_db() -> None:
     with _lock:
-        get_conn().executescript(SCHEMA)
+        conn = get_conn()
+        conn.executescript(SCHEMA)
+        for table, column, decl in MIGRATIONS:
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def reset_db() -> None:

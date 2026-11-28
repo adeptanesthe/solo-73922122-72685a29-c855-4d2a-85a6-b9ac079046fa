@@ -17,13 +17,14 @@ original receipt.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import RedirectResponse
 
 from . import db
@@ -34,10 +35,14 @@ from .models import (
     ContractOut,
     LegOut,
     ReceiptOut,
+    TransferCreate,
+    TransferReceiptOut,
     TrialOut,
 )
 from .seed import insert_demo_batch, seed_if_empty
 from .solver import MAX_BATCH_CONTRACTS, ContractLegs, solve
+from .terms import row_terms_hash
+from .transfer import TransferAmountError, transfer_amounts
 
 
 @asynccontextmanager
@@ -83,6 +88,7 @@ def _contract_view(row: sqlite3.Row) -> dict:
         "state": row["state"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "created_by_transfer": row["created_by_transfer"],
     }
 
 
@@ -135,6 +141,38 @@ def _receipt_view(row: sqlite3.Row) -> dict:
         "quote_reduction": row["quote_reduction"],
         "contract_nos": json.loads(row["contract_nos"]),
         "terminated_at": row["terminated_at"],
+    }
+
+
+def _transfer_view(row: sqlite3.Row) -> dict:
+    return {
+        "transfer_id": row["transfer_id"],
+        "transfer_no": row["transfer_no"],
+        "batch_id": row["batch_id"],
+        "contract_no": row["contract_no"],
+        "from_party": row["from_party"],
+        "to_party": row["to_party"],
+        "base_ccy": row["base_ccy"],
+        "quote_ccy": row["quote_ccy"],
+        "base_amount": row["base_amount"],
+        "quote_amount": row["quote_amount"],
+        "contracts": [
+            {
+                "contract_no": row["new_contract_no"],
+                "base_ccy": row["base_ccy"],
+                "base_amount": row["new_base_amount"],
+                "quote_ccy": row["quote_ccy"],
+                "quote_amount": row["new_quote_amount"],
+            },
+            {
+                "contract_no": row["residual_contract_no"],
+                "base_ccy": row["base_ccy"],
+                "base_amount": row["residual_base_amount"],
+                "quote_ccy": row["quote_ccy"],
+                "quote_amount": row["residual_quote_amount"],
+            },
+        ],
+        "created_at": row["created_at"],
     }
 
 
@@ -256,6 +294,221 @@ def get_contract(contract_no: str):
         return _contract_view(row)
 
 
+# --------------------------------------------------------------------------- #
+# share transfers
+# --------------------------------------------------------------------------- #
+
+@app.post(
+    "/transfers",
+    status_code=201,
+    response_model=TransferReceiptOut,
+    tags=["transfers"],
+    responses={200: {"description": "Idempotent replay of an existing transfer"}},
+)
+def create_transfer(body: TransferCreate, response: Response):
+    """Novate part of an original contract to a third institution.
+
+    Only an originally recorded contract that is still ACTIVE (not delivered,
+    not terminated) can be transferred, and it can be transferred repeatedly:
+    each transfer splits off a new contract (under a generated number) for the
+    receiving party and leaves a positive residual under the original number.
+
+    The base-currency share is taken from the request; the other leg is
+    derived from the original contract's initial two-currency ratio on a
+    cumulative basis (floor division) minus what was already moved.
+
+    Re-posting the same ``transfer_no`` with the same content replays the
+    original receipt; reusing the number with different content is rejected.
+    A failed validation leaves every balance unchanged.
+    """
+    request_hash = hashlib.sha256(
+        json.dumps(
+            [
+                body.transfer_no, body.contract_no, body.from_party,
+                body.to_party, body.base_amount,
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    with db.locked(), db.txn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM contract_transfers WHERE transfer_no = ?", (body.transfer_no,)
+        ).fetchone()
+        if existing is not None:
+            if existing["request_hash"] != request_hash:
+                raise _err(
+                    409,
+                    "TRANSFER_NO_CONFLICT",
+                    f"transfer {body.transfer_no} already exists with different content",
+                )
+            response.status_code = 200  # replay, not a fresh creation
+            return _transfer_view(existing)
+
+        contract = conn.execute(
+            "SELECT * FROM contracts WHERE contract_no = ?", (body.contract_no,)
+        ).fetchone()
+        if contract is None:
+            raise _err(404, "CONTRACT_NOT_FOUND", f"contract {body.contract_no} does not exist")
+        if contract["created_by_transfer"] is not None:
+            raise _err(
+                409,
+                "TRANSFER_CONTRACT_NOT_ORIGINAL",
+                f"contract {body.contract_no} was created by a transfer and is not an"
+                " original contract; transfer its original instead",
+            )
+        if contract["state"] == "TERMINATED":
+            raise _err(
+                409,
+                "CONTRACT_TERMINATED",
+                f"contract {body.contract_no} is terminated and cannot be transferred",
+            )
+        if contract["state"] != "ACTIVE":
+            raise _err(
+                409,
+                "CONTRACT_NOT_ACTIVE",
+                f"contract {body.contract_no} is {contract['state']} and cannot be transferred",
+            )
+
+        batch = _get_batch_or_404(conn, contract["batch_id"])
+        base_ccy = batch["base_ccy"]
+        quote_ccy = batch["ccy1"] if batch["ccy2"] == base_ccy else batch["ccy2"]
+
+        from_party = body.from_party
+        if from_party not in (contract["party_a"], contract["party_b"]):
+            raise _err(
+                400,
+                "TRANSFER_PARTY_NOT_ON_CONTRACT",
+                f"{from_party} is not a party to contract {body.contract_no}",
+            )
+        if body.to_party in (contract["party_a"], contract["party_b"]):
+            raise _err(
+                400,
+                "TRANSFER_TO_CONTRACT_PARTY",
+                f"{body.to_party} is already a party to contract {body.contract_no}",
+            )
+
+        # Reconstruct the original contract's initial legs from its current
+        # residual plus every share already split off under this number.
+        children = conn.execute(
+            "SELECT * FROM contracts WHERE created_by_transfer = ?",
+            (body.contract_no,),
+        ).fetchall()
+
+        def split_legs(row: sqlite3.Row) -> tuple[int, int]:
+            if row["pay_ccy_a"] == base_ccy:
+                return row["pay_amt_a"], row["pay_amt_b"]
+            return row["pay_amt_b"], row["pay_amt_a"]
+
+        orig_base, orig_quote = split_legs(contract)
+        moved_base = moved_quote = 0
+        for child in children:
+            child_base, child_quote = split_legs(child)
+            orig_base += child_base
+            orig_quote += child_quote
+            moved_base += child_base
+            moved_quote += child_quote
+
+        try:
+            base_share, quote_share = transfer_amounts(
+                orig_base, orig_quote, moved_base, moved_quote, body.base_amount
+            )
+        except TransferAmountError as exc:
+            raise _err(400, exc.code, exc.message) from exc
+
+        if conn.execute(
+            "SELECT 1 FROM contracts WHERE contract_no = ?", (body.transfer_no,)
+        ).fetchone():
+            raise _err(
+                409,
+                "CONTRACT_EXISTS",
+                f"contract {body.transfer_no} already exists",
+            )
+
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM contracts WHERE batch_id = ?", (batch["batch_id"],)
+        ).fetchone()["c"]
+        if count + 1 > MAX_BATCH_CONTRACTS:
+            raise _err(
+                400,
+                "BATCH_FULL",
+                f"a batch holds at most {MAX_BATCH_CONTRACTS} contracts;"
+                " a transfer needs room for one more",
+            )
+
+        residual_base = orig_base - moved_base - base_share
+        residual_quote = orig_quote - moved_quote - quote_share
+
+        # New contract number: sequential per original, skipping taken numbers.
+        sequence = len(children) + 1
+        while True:
+            new_contract_no = f"{body.contract_no}-T{sequence:02d}"
+            if not conn.execute(
+                "SELECT 1 FROM contracts WHERE contract_no = ?", (new_contract_no,)
+            ).fetchone():
+                break
+            sequence += 1
+
+        # Keep each contract's column orientation; the transferee replaces the
+        # transferor on whichever party column the transferor occupied.
+        new_party_a = body.to_party if contract["party_a"] == from_party else contract["party_a"]
+        new_party_b = body.to_party if contract["party_b"] == from_party else contract["party_b"]
+        if contract["pay_ccy_a"] == base_ccy:
+            new_amt_a, new_amt_b = base_share, quote_share
+            res_amt_a, res_amt_b = residual_base, residual_quote
+        else:
+            new_amt_a, new_amt_b = quote_share, base_share
+            res_amt_a, res_amt_b = residual_quote, residual_base
+
+        now = db.utcnow()
+        transfer_id = _new_id("XF")
+        conn.execute(
+            "INSERT INTO contract_transfers (transfer_id, transfer_no, contract_no,"
+            " batch_id, from_party, to_party, base_ccy, quote_ccy, base_amount, quote_amount,"
+            " new_contract_no, residual_contract_no, new_base_amount, new_quote_amount,"
+            " residual_base_amount, residual_quote_amount, request_hash, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                transfer_id, body.transfer_no, body.contract_no, batch["batch_id"],
+                body.from_party, body.to_party, base_ccy, quote_ccy,
+                base_share, quote_share, new_contract_no, body.contract_no,
+                base_share, quote_share, residual_base, residual_quote,
+                request_hash, now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO contracts (contract_no, batch_id, party_a, party_b,"
+            " pay_ccy_a, pay_amt_a, pay_ccy_b, pay_amt_b, state, created_at, updated_at,"
+            " created_by_transfer)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)",
+            (
+                new_contract_no, batch["batch_id"], new_party_a, new_party_b,
+                contract["pay_ccy_a"], new_amt_a, contract["pay_ccy_b"], new_amt_b,
+                now, now, body.contract_no,
+            ),
+        )
+        conn.execute(
+            "UPDATE contracts SET pay_amt_a = ?, pay_amt_b = ?, updated_at = ?"
+            " WHERE contract_no = ?",
+            (res_amt_a, res_amt_b, now, body.contract_no),
+        )
+        row = conn.execute(
+            "SELECT * FROM contract_transfers WHERE transfer_id = ?", (transfer_id,)
+        ).fetchone()
+        return _transfer_view(row)
+
+
+@app.get("/transfers/{transfer_no}", response_model=TransferReceiptOut, tags=["transfers"])
+def get_transfer(transfer_no: str):
+    with db.locked():
+        row = db.get_conn().execute(
+            "SELECT * FROM contract_transfers WHERE transfer_no = ?", (transfer_no,)
+        ).fetchone()
+        if row is None:
+            raise _err(404, "TRANSFER_NOT_FOUND", f"transfer {transfer_no} does not exist")
+        return _transfer_view(row)
+
+
 @app.post("/contracts/{contract_no}/deliver", response_model=ContractOut, tags=["contracts"])
 def deliver_contract(contract_no: str):
     """Send a contract to delivery by contract number.
@@ -312,6 +565,7 @@ def create_trial(batch_id: str):
         ]
         base_ccy = batch["base_ccy"]
         quote_ccy = batch["ccy1"] if batch["ccy2"] == base_ccy else batch["ccy2"]
+        snapshot_terms = {r["contract_no"]: row_terms_hash(r) for r in rows}
 
     # Solve on the snapshot WITHOUT holding the DB lock: deliveries and other
     # state changes keep working while the search runs.  Confirmation later
@@ -331,8 +585,11 @@ def create_trial(batch_id: str):
             ),
         )
         conn.executemany(
-            "INSERT INTO trial_items (trial_id, contract_no) VALUES (?, ?)",
-            [(trial_id, no) for no in solution.contract_nos],
+            "INSERT INTO trial_items (trial_id, contract_no, terms_hash) VALUES (?, ?, ?)",
+            [
+                (trial_id, no, snapshot_terms[no])
+                for no in solution.contract_nos
+            ],
         )
         row = conn.execute("SELECT * FROM trials WHERE trial_id = ?", (trial_id,)).fetchone()
         return _trial_view(row)
@@ -376,16 +633,21 @@ def confirm_trial(trial_id: str):
                 })
             else:
                 items = conn.execute(
-                    "SELECT contract_no FROM trial_items WHERE trial_id = ? ORDER BY contract_no",
+                    "SELECT contract_no, terms_hash FROM trial_items"
+                    " WHERE trial_id = ? ORDER BY contract_no",
                     (trial_id,),
                 ).fetchall()
                 stale = []
                 for item in items:
-                    state = conn.execute(
-                        "SELECT state FROM contracts WHERE contract_no = ?", (item["contract_no"],)
-                    ).fetchone()["state"]
-                    if state != "ACTIVE":
-                        stale.append({"contract_no": item["contract_no"], "state": state})
+                    row = conn.execute(
+                        "SELECT * FROM contracts WHERE contract_no = ?", (item["contract_no"],)
+                    ).fetchone()
+                    if row["state"] != "ACTIVE":
+                        stale.append({"contract_no": item["contract_no"], "state": row["state"]})
+                    elif item["terms_hash"] is not None and row_terms_hash(row) != item["terms_hash"]:
+                        # Terms changed after the trial snapshot (e.g. a share
+                        # transfer amended the contract): reject the whole sheet.
+                        stale.append({"contract_no": item["contract_no"], "state": "AMENDED"})
                 if stale:
                     reason = (
                         "trial sheet rejected: "

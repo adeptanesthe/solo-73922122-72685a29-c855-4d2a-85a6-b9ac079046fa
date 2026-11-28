@@ -82,6 +82,7 @@ class ContractOut(BaseModel):
     state: str
     created_at: str
     updated_at: str
+    created_by_transfer: Optional[str] = None
 
 
 class BatchOut(BaseModel):
@@ -120,3 +121,58 @@ class ReceiptOut(BaseModel):
     quote_reduction: int
     contract_nos: list[str]
     terminated_at: str
+
+
+class TransferCreate(BaseModel):
+    """Register a share transfer from the transferor to a third institution.
+
+    ``from_party`` must be one of the original contract's two parties and
+    ``to_party`` a different institution; ``base_amount`` is the share of the
+    original contract's base-currency leg to move, in smallest units.
+    """
+
+    transfer_no: str = Field(pattern=ID_PATTERN, examples=["XFER-0001"])
+    contract_no: str = Field(pattern=ID_PATTERN, examples=["FXD-0001"])
+    from_party: str = Field(min_length=1, max_length=64, examples=["ALPHA"])
+    to_party: str = Field(min_length=1, max_length=64, examples=["ZETA"])
+    base_amount: int = Field(gt=0, le=MAX_AMOUNT, examples=[250_000])
+
+    @field_validator("from_party", "to_party")
+    @classmethod
+    def strip_transfer_party(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("party name must be non-empty")
+        return v
+
+    @model_validator(mode="after")
+    def check_transfer(self) -> "TransferCreate":
+        if self.from_party == self.to_party:
+            raise ValueError("from_party and to_party must be different institutions")
+        return self
+
+
+class TransferContractOut(BaseModel):
+    """One of the two contracts produced by a transfer (new share / residual)."""
+
+    contract_no: str
+    base_ccy: str
+    base_amount: int
+    quote_ccy: str
+    quote_amount: int
+
+
+class TransferReceiptOut(BaseModel):
+    transfer_id: str
+    transfer_no: str
+    batch_id: str
+    contract_no: str
+    from_party: str
+    to_party: str
+    base_ccy: str
+    quote_ccy: str
+    base_amount: int
+    quote_amount: int
+    contracts: list[TransferContractOut]
+    created_at: str
+
