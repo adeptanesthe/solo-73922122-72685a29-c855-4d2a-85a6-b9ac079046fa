@@ -1,0 +1,15 @@
+services:
+  fx-termination:
+    build: .
+    container_name: fx-termination
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DB_PATH: /data/app.db
+      SEED_DEMO: "true"   # seed the synthetic demo batch on first start
+    volumes:
+      - fxdata:/data
+    restart: unless-stopped
+
+volumes:
+  fxdata:
